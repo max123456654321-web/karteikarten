@@ -265,6 +265,7 @@ window.MathJax = {
     background: linear-gradient(90deg, var(--accent), var(--good));
     height: 100%; width: 0%; transition: width .3s ease;
   }
+  .dir-row { text-align: center; margin-top: 10px; }
   .progress-count { text-align: center; color: var(--ink-soft); font-size: .88rem; margin-top: 8px; font-weight: 600; }
 
   .card-area {
@@ -3639,6 +3640,7 @@ async function renderHome() {
       const favCount = cards.filter(c => c.favorite).length;
       const examCount = cards.filter(isExamCard).length;
       const stats = computeDeckStats(cards, deck);
+      const direction = detectDirection(deck, cards);
       deckItemsHtml += `
         <div class="deck-card">
           <div class="deck-main">
@@ -3658,6 +3660,7 @@ async function renderHome() {
             <button class="secondary" data-action="study-fav" data-id="${deck.id}" ${favCount === 0 ? 'disabled' : ''}>⭐ Favoriten (${favCount})</button>
             <button class="secondary" data-action="study-exam" data-id="${deck.id}" ${examCount === 0 ? 'disabled' : ''} title="Nur die Karten mit dem Badge PRÜFUNGSFRAGE durchgehen">🎓 Prüfungsfragen (${examCount})</button>
             <button class="secondary" data-action="export" data-id="${deck.id}" ${cards.length === 0 ? 'disabled' : ''} title="Stapel mit Lernfortschritt exportieren (zum Teilen aufs andere Gerät)">⬆️ Export</button>
+            ${direction ? directionButtonHtml(deck, direction, `data-action="direction" data-id="${deck.id}"`) : ''}
             <button class="delete-btn" data-action="delete" data-id="${deck.id}">Löschen</button>
           </div>
         </div>`;
@@ -3719,6 +3722,14 @@ async function renderHome() {
   });
   app.querySelectorAll('[data-action="delete"]').forEach(btn => {
     btn.addEventListener('click', () => confirmDeleteDeck(parseInt(btn.dataset.id, 10)));
+  });
+  app.querySelectorAll('[data-action="direction"]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const deck = decks.find(d => d.id === parseInt(btn.dataset.id, 10));
+      await toggleDirection(deck);
+      const direction = detectDirection(deck, await Store.getCardsForDeck(deck.id));
+      btn.textContent = '🔄 ' + directionLabel(deck, direction);
+    });
   });
   app.querySelectorAll('[data-action="export"]').forEach(btn => {
     btn.addEventListener('click', () => exportDeck(parseInt(btn.dataset.id, 10)));
@@ -3868,7 +3879,7 @@ async function exportDeck(deckId) {
     format: EXPORT_FORMAT,
     version: 1,
     exportedAt: Date.now(),
-    deck: { name: deck.name, newPerDay: deck.newPerDay || 20 },
+    deck: { name: deck.name, newPerDay: deck.newPerDay || 20, reversed: !!deck.reversed },
     cards: cards.map(c => ({
       front: c.front || '', back: c.back || '', css: c.css || '', mcData: c.mcData || null,
       tags: c.tags || '',
@@ -3994,6 +4005,7 @@ async function saveExportedDeck(name, obj) {
     name,
     importDate: Date.now(),
     newPerDay: d.newPerDay || 20,
+    reversed: !!d.reversed,
     newIntroducedToday: 0,
     newIntroducedDate: null
   });
@@ -4079,7 +4091,7 @@ async function startStudySession(deckId, resumeCardId = null) {
   }
 
   currentSession = {
-    deck, batchSize,
+    deck, batchSize, direction: detectDirection(deck, allCards),
     learning: dueLearning.slice(),   // schon fällige Lernkarten sofort in Arbeit
     newPool, reviewPool, aheadPool,
     deferredPool, activeCards,
@@ -4141,7 +4153,7 @@ function renderMcCard(mcData) {
 // Gemeinsames Karten-Markup für Lern- und Durchsehen-Ansicht.
 // Bindet die (auf den Wrapper beschränkte) Notiztyp-CSS ein, damit z.B.
 // Multiple-Choice-Layouts, Farben und Abstände wie im echten Anki aussehen.
-function flashcardMarkup(card) {
+function flashcardMarkup(card, reversed) {
   if (card.mcData) {
     const { front, back } = renderMcCard(card.mcData);
     return `
@@ -4161,6 +4173,12 @@ function flashcardMarkup(card) {
   // dunkel zu stehen. Layout, Abstände und Schriftgrößen bleiben erhalten.
   let scopedCss = scopeCss(card.css || '', 'anki-card-scope');
   if (isDarkMode()) scopedCss = stripColorDeclarations(scopedCss);
+  // Umgekehrte Abfragerichtung: Lösung als Frage zeigen und andersherum
+  const turned = reversed && canReverseCard(card);
+  const front = turned ? splitBackHtml(card).answer : card.front;
+  const back = turned
+    ? stripDrawMarker(card.front) + `<div class="back-question"><div class="side-label">Frage</div>${stripDrawMarker(front)}</div>`
+    : backMarkup(card);
   // Der Platzhalter [zeichenfeld] wird aus dem Text entfernt und markiert genau
   // die Stelle, an der das Zeichenfeld eingesetzt wird (siehe withDrawAnchor).
   // #draw-persist nimmt das Zeichenfeld auf, sobald die Rückseite gezeigt wird —
@@ -4169,12 +4187,12 @@ function flashcardMarkup(card) {
     <style>${scopedCss}</style>
     <div id="card-front-wrap">
       <div class="side-label">Vorderseite</div>
-      <div id="card-front" class="anki-card-scope">${withDrawAnchor(card.front)}</div>
+      <div id="card-front" class="anki-card-scope">${withDrawAnchor(front)}</div>
     </div>
     <div id="draw-persist"></div>
     <div id="card-back-wrap" style="display:none">
       <div class="side-label">Rückseite</div>
-      <div id="card-back" class="anki-card-scope">${backMarkup(card)}</div>
+      <div id="card-back" class="anki-card-scope">${back}</div>
     </div>
   `;
 }
@@ -4215,6 +4233,128 @@ function backMarkup(card) {
   if (!question) return stripDrawMarker(answer);
   return stripDrawMarker(answer) +
     `<div class="back-question"><div class="side-label">Frage</div>${stripDrawMarker(question)}</div>`;
+}
+
+/* ---------------------------------------------------------------------
+   Abfragerichtung (Vokabeln): Fremdsprache -> Deutsch oder umgekehrt
+   ---------------------------------------------------------------------
+   deck.reversed dreht nur die ANZEIGE um; Karten und Lernfortschritt bleiben
+   unverändert und gelten für beide Richtungen gemeinsam. Der Knopf erscheint
+   nur bei Stapeln, die nach Vokabeln aussehen (detectDirection).
+   --------------------------------------------------------------------- */
+const LANG_NAMES = [
+  ['Deutsch', /deutsch|german/i], ['Englisch', /englisch|english/i],
+  ['Spanisch', /spanisch|spanish|español/i], ['Französisch', /französisch|french|français/i],
+  ['Italienisch', /italienisch|italian/i], ['Portugiesisch', /portugiesisch|portugu/i],
+  ['Latein', /latein|latin\b/i], ['Russisch', /russisch|russian/i],
+  ['Türkisch', /türkisch|turkish/i], ['Niederländisch', /niederländisch|dutch/i],
+  ['Schwedisch', /schwedisch|swedish/i], ['Norwegisch', /norwegisch|norwegian/i],
+  ['Dänisch', /dänisch|danish/i], ['Polnisch', /polnisch|polish/i],
+  ['Kroatisch', /kroatisch|croatian/i], ['Griechisch', /griechisch|greek/i],
+  ['Arabisch', /arabisch|arabic/i], ['Japanisch', /japanisch|japanese/i],
+  ['Chinesisch', /chinesisch|chinese/i], ['Koreanisch', /koreanisch|korean/i]
+];
+// Typische kleine Wörter und Wortformen — reicht über viele Karten gezählt aus
+const LANG_HINTS = {
+  Deutsch: [new Set('der die das den dem ein eine einen und ist nicht ich du er wir ihr sie sich mit für auf zu von'.split(' ')),
+    /[äöüß]|ung$|lich$|keit$|heit$|sch|cht/],
+  Englisch: [new Set('the to of and is are you i my your with it for this that'.split(' ')),
+    /ing$|^wh|th|ght|ness$|ee|oo/],
+  Spanisch: [new Set('el la los las un una que es con por para yo de se'.split(' ')),
+    /[ñáíóú]|ción$|dad$|ado$|..ar$|..ir$/],
+  Französisch: [new Set('le la les un une des du de est je il se avec pour'.split(' ')),
+    /[çèêàùœ]|eau|eux$|oir$|aire$|^[ld]'/],
+  Italienisch: [new Set('il lo la gli un una che è con per di si'.split(' ')),
+    /zione$|[àèìò]|...are$|...ere$|...ire$|gli|tt[oaie]$/]
+};
+
+// Anteil der Texte (0–1), die nach der Sprache aussehen
+function langScore(texts, lang) {
+  const hint = LANG_HINTS[lang];
+  if (!hint || !texts.length) return 0;
+  let n = 0;
+  for (const t of texts) {
+    const words = t.normalize('NFC').replace(/’/g, "'").match(/[\p{L}']+/gu) || [];
+    if (words.some(w => hint[0].has(w.toLowerCase()) || hint[1].test(w.toLowerCase()))) n += 1;
+    // Großgeschriebene Hauptwörter ("Haus") sprechen etwas für Deutsch
+    else if (lang === 'Deutsch' && words.some(w => /^\p{Lu}\p{Ll}/u.test(w))) n += 0.5;
+  }
+  return n / texts.length;
+}
+
+function guessLang(texts) {
+  const r = Object.keys(LANG_HINTS).map(l => [l, langScore(texts, l)]).sort((a, b) => b[1] - a[1]);
+  return r[0][1] >= 0.2 && r[0][1] >= 1.3 * r[1][1] ? r[0][0] : null;
+}
+
+// MC-, Lückentext- und Zeichenkarten lassen sich nicht sinnvoll umdrehen
+function canReverseCard(card) {
+  if (card.mcData || /class\s*=\s*["']?cloze/i.test(card.back || '')) return false;
+  if (!htmlHasContent(card.front) || !htmlHasContent(splitBackHtml(card).answer)) return false;
+  const det = detectDrawing(card);
+  return !det.on || det.reason === 'text';
+}
+
+// Liefert [Sprache vorne, Sprache hinten] oder null (kein Vokabelstapel).
+// Zuerst zählt der Stapelname, sonst entscheidet der Kartentext.
+function detectDirection(deck, cards) {
+  const step = Math.max(1, Math.floor(cards.length / 60));
+  const sample = cards.filter((c, i) => i % step === 0);
+  const usable = sample.filter(canReverseCard);
+  if (!usable.length || usable.length < sample.length / 2) return null;
+
+  const parser = new DOMParser();
+  const plain = html => {
+    const d = parser.parseFromString((html || '').replace(/</g, ' <'), 'text/html');
+    d.querySelectorAll('style, script').forEach(el => el.remove());
+    return d.body.textContent.replace(/\s+/g, ' ').trim();
+  };
+  const fronts = usable.map(c => plain(c.front));
+  const backs = usable.map(c => plain(splitBackHtml(c).answer));
+
+  const name = (deck.name || '').normalize('NFC');
+  const named = LANG_NAMES.filter(l => l[1].test(name)).map(l => l[0]);
+  const foreign = named.filter(l => l !== 'Deutsch');
+  if (foreign.length === 1 || foreign.length === 2) {
+    const a = foreign[0], b = foreign[1] || 'Deutsch';
+    const diff = langScore(fronts, a) - langScore(backs, a) + langScore(backs, b) - langScore(fronts, b);
+    return diff >= 0 ? [a, b] : [b, a];
+  }
+
+  // Ohne Sprache im Namen nur kurze Karten — Fachfragen sind keine Vokabeln
+  const median = texts => texts.map(t => t.length).sort((x, y) => x - y)[Math.floor(texts.length / 2)];
+  if (median(fronts) > 60 || median(backs) > 120) return null;
+  const f = guessLang(fronts), b = guessLang(backs);
+  if (f === 'Deutsch' && b === 'Deutsch') return null;
+  if (f && b && f !== b) return [f, b];
+  if (f && !b && f !== 'Deutsch') return [f, 'Deutsch'];
+  if (b && !f && b !== 'Deutsch') return ['Deutsch', b];
+  return ['Vorderseite', 'Rückseite'];
+}
+
+function isReversed(session) { return !!(session.direction && session.deck.reversed); }
+
+function directionLabel(deck, direction) {
+  return (deck.reversed ? direction.slice().reverse() : direction).join(' → ');
+}
+
+function directionButtonHtml(deck, direction, attrs) {
+  return `<button class="secondary" ${attrs} title="Abfragerichtung umdrehen">🔄 ${directionLabel(deck, direction)}</button>`;
+}
+
+function directionRowHtml(session) {
+  if (!session.direction) return '';
+  return `<div class="dir-row">${directionButtonHtml(session.deck, session.direction, 'id="dir-toggle"')}</div>`;
+}
+
+async function toggleDirection(deck) {
+  deck.reversed = !deck.reversed;
+  await Store.updateDeck(deck);
+}
+
+function wireDirectionButton(session, render) {
+  const btn = document.getElementById('dir-toggle');
+  if (btn) btn.addEventListener('click', async () => { await toggleDirection(session.deck); render(); });
 }
 
 // Entfernt eine Karte aus allen Pools (nach Objekt-Identität).
@@ -4331,11 +4471,12 @@ function renderStudyView() {
       <div class="progress-wrap">
         <div class="progress-bar-track"><div class="progress-bar-fill" style="width:${progressPct}%"></div></div>
         <div class="progress-count">${doneCount} / ${denom}${aheadHint}</div>
+        ${directionRowHtml(s)}
       </div>
       <div class="card-area">
         <button class="card-del-btn" id="card-del" title="Diese Karte dauerhaft löschen">🗑</button>
         <button class="card-fav-btn" id="fav-toggle">${card.favorite ? '⭐' : '☆'}</button>
-        <div class="flashcard" id="flashcard">${flashcardMarkup(card)}</div>
+        <div class="flashcard" id="flashcard">${flashcardMarkup(card, isReversed(s))}</div>
       </div>
       <div class="tap-hint" id="tap-hint">Doppeltipp zum Umdrehen</div>
       <div class="answer-buttons answer-buttons-5" id="answer-buttons" style="display:none">
@@ -4354,6 +4495,8 @@ function renderStudyView() {
   });
 
   document.getElementById('open-settings').addEventListener('click', openSettings);
+
+  wireDirectionButton(s, renderStudyView);
 
   document.getElementById('card-del').addEventListener('click', confirmDeleteCurrentStudyCard);
 
@@ -4447,6 +4590,7 @@ async function startBrowseSession(deckId, filter = 'all', resumeCardId = null) {
     if (i !== -1) index = i;
   }
   browseSession = { deck, cards, index, mode: 'single', filter,
+    direction: filter === 'exam' ? null : detectDirection(deck, all),
     favoritesMode: filter === 'fav', examMode: filter === 'exam' };
   renderBrowseView();
   return true;
@@ -4691,8 +4835,9 @@ function isExamCard(card) {
 
 // Kurzvorschau einer Karte für Kachel-/Listenansicht: Klartext (HTML-Tags
 // entfernt) plus erstes Bild, falls vorhanden.
-function getCardPreview(card) {
-  const html = stripDrawMarker(card.mcData ? card.mcData.frage : (card.front || ''));
+function getCardPreview(card, reversed) {
+  const html = stripDrawMarker(card.mcData ? card.mcData.frage
+    : reversed && canReverseCard(card) ? splitBackHtml(card).answer : (card.front || ''));
   const imgMatch = /<img[^>]+src="([^"]*)"/.exec(html);
   const text = html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
   return { text: text || '(ohne Text)', imgSrc: imgMatch ? imgMatch[1] : null };
@@ -4883,7 +5028,7 @@ function renderBrowseGridView() {
   destroyDrawField();
   const b = browseSession;
   const tilesHtml = b.cards.map((card, i) => {
-    const p = getCardPreview(card);
+    const p = getCardPreview(card, isReversed(b));
     return `
       <div class="card-tile" data-index="${i}">
         <button class="tile-fav-btn" data-index="${i}">${card.favorite ? '⭐' : '☆'}</button>
@@ -4909,7 +5054,7 @@ function renderBrowseListView() {
   destroyDrawField();
   const b = browseSession;
   const rowsHtml = b.cards.map((card, i) => {
-    const p = getCardPreview(card);
+    const p = getCardPreview(card, isReversed(b));
     return `
       <div class="card-row" data-index="${i}">
         <button class="row-fav-btn" data-index="${i}">${card.favorite ? '⭐' : '☆'}</button>
@@ -4942,6 +5087,7 @@ function renderBrowseSingleView() {
       <div class="progress-wrap">
         <div class="progress-bar-track"><div class="progress-bar-fill" style="width:${pct}%"></div></div>
         <div class="progress-count">${b.index + 1} / ${b.cards.length}</div>
+        ${directionRowHtml(b)}
       </div>
       <!-- Blättern steht ÜBER der Karte: Beim schnellen Weitertippen liegt der
            Knopf so immer an derselben Stelle, egal wie lang die Karte ist.
@@ -4955,7 +5101,7 @@ function renderBrowseSingleView() {
         <button class="card-del-btn" id="browse-delete" title="Diese Karte dauerhaft löschen">🗑</button>
         <button class="card-fav-btn" id="fav-toggle">${card.favorite ? '⭐' : '☆'}</button>
         ${card.deferred ? `<span class="card-defer-badge beside-del">Später</span>` : ''}
-        <div class="flashcard" id="flashcard">${flashcardMarkup(card)}</div>
+        <div class="flashcard" id="flashcard">${flashcardMarkup(card, isReversed(b))}</div>
       </div>
       <div class="tap-hint" id="tap-hint">Doppeltipp zum Umdrehen</div>
       ${card.deferred ? `<button class="browse-undefer-btn" id="undefer-btn">↩︎ „Später"-Markierung aufheben</button>` : ''}
@@ -4963,6 +5109,7 @@ function renderBrowseSingleView() {
   `;
 
   wireBrowseHeader();
+  wireDirectionButton(b, renderBrowseView);
   document.getElementById('browse-delete').addEventListener('click', () => confirmDeleteCard(card));
   const undeferBtn = document.getElementById('undefer-btn');
   if (undeferBtn) undeferBtn.addEventListener('click', () => undeferCard(card));
