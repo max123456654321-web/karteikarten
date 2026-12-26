@@ -3674,6 +3674,7 @@ async function renderHome() {
         <div class="import-icon">📁</div>
         <div>.apkg- oder Export-Datei hierher ziehen</div>
         <button class="primary" id="import-btn">Datei auswählen</button>
+        <button class="primary" id="paste-btn">📋 Einfügen</button>
         <input type="file" id="file-input">
       </div>
       <div class="deck-list">${deckItemsHtml}</div>
@@ -3692,6 +3693,7 @@ async function renderHome() {
                 (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
   if (!isIOS) fileInput.accept = '.apkg,.json,application/json';
   document.getElementById('import-btn').addEventListener('click', () => fileInput.click());
+  document.getElementById('paste-btn').addEventListener('click', pasteImport);
   fileInput.addEventListener('change', (e) => {
     if (e.target.files.length) handleImport(e.target.files[0]);
   });
@@ -3913,17 +3915,61 @@ async function handleImportExport(file) {
     showToast('Die Datei konnte nicht gelesen werden');
     return;
   }
+  await importExportObject(obj, file.name.replace(/(\.karteikarten)?\.json$/i, ''));
+}
+
+/* Import aus der Zwischenablage: Export-Text z. B. im Claude-Chat kopieren und
+   hier einfügen, ohne Umweg über eine Datei. iPadOS zeigt beim Lesen der
+   Zwischenablage eine kleine "Einsetzen"-Blase, die man antippen muss. */
+async function pasteImport() {
+  let text = '';
+  try {
+    text = await navigator.clipboard.readText();
+  } catch (e) { /* nicht erlaubt oder nicht unterstützt */ }
+  if (text.trim()) return importPastedText(text);
+
+  // Rückfallebene: Textfeld zum Einfügen von Hand
+  showModal({
+    title: 'Karten einfügen',
+    body: '<textarea id="paste-text" placeholder="Kopierten Text hier einfügen" autocapitalize="off" autocorrect="off" spellcheck="false" '
+      + 'style="width:100%;height:30vh;font:16px/1.4 ui-monospace,Menlo,monospace"></textarea>',
+    actions: [
+      { label: 'Abbrechen', class: 'secondary' },
+      { label: 'Importieren', class: 'primary', onClick: async () => {
+          const eingabe = document.getElementById('paste-text').value;
+          if (!eingabe.trim()) { showToast('Das Textfeld ist leer'); return; }
+          await importPastedText(eingabe);
+        } }
+    ]
+  });
+}
+
+async function importPastedText(text) {
+  // Drumherum (```json, Begleitsatz aus dem Chat) wegschneiden
+  const json = text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1);
+  let obj;
+  try {
+    obj = JSON.parse(json);
+  } catch (e) {
+    showToast('Der Text ist kein vollständiger Karten-Export — bitte noch einmal ganz kopieren');
+    return;
+  }
+  closeModal();
+  await importExportObject(obj, 'Eingefügter Stapel');
+}
+
+async function importExportObject(obj, fallbackName) {
   if (!obj || obj.format !== EXPORT_FORMAT || !Array.isArray(obj.cards)) {
-    showToast('Das ist keine gültige Karteikarten-Export-Datei');
+    showToast('Das ist kein gültiger Karteikarten-Export');
     return;
   }
 
-  const deckName = (obj.deck && obj.deck.name) || file.name.replace(/(\.karteikarten)?\.json$/i, '');
+  const deckName = (obj.deck && obj.deck.name) || fallbackName;
   const existing = await Store.findDeckByName(deckName);
   if (existing) {
     showModal({
       title: 'Stapel existiert bereits',
-      body: `Ein Stapel namens "${escapeHtml(deckName)}" existiert schon. Überschreiben (ersetzt den Lernfortschritt hier durch den aus der Datei) oder als neuen Stapel anlegen?`,
+      body: `Ein Stapel namens "${escapeHtml(deckName)}" existiert schon. Überschreiben (ersetzt den Lernfortschritt hier durch den importierten) oder als neuen Stapel anlegen?`,
       actions: [
         { label: 'Abbrechen', class: 'secondary' },
         { label: 'Als neu anlegen', class: 'secondary', onClick: async () => {
